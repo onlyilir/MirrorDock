@@ -14,10 +14,11 @@ final class Capture {
     private Object virtualDisplay;   // android.hardware.display.VirtualDisplay (Android 14+ path)
     private IBinder surfaceDisplay;  // SurfaceControl display token (older path)
     private int layerStack;
+    int displayId;                   // which phone display to copy: 0 = its own screen, others = glasses, TV, monitor
 
     /** Reads the display size and picks the capture size (long side <= maxSize, multiple of align). */
     void measure(int maxSize, int align) throws Exception {
-        int[] info = displayInfo();
+        int[] info = displayInfo(displayId);
         deviceWidth = info[0];
         deviceHeight = info[1];
         layerStack = info[3];
@@ -44,7 +45,7 @@ final class Capture {
     private void startDisplayManager(Surface surface) throws Exception {
         Method m = DisplayManager.class.getMethod("createVirtualDisplay",
                 String.class, int.class, int.class, int.class, Surface.class);
-        virtualDisplay = m.invoke(null, "mirrordock", width, height, 0, surface);
+        virtualDisplay = m.invoke(null, "mirrordock", width, height, displayId, surface);
     }
 
     private void startSurfaceControl(Surface surface) throws Exception {
@@ -64,7 +65,7 @@ final class Capture {
 
     boolean displayChanged() {
         try {
-            int[] info = displayInfo();
+            int[] info = displayInfo(displayId);
             return info[0] != deviceWidth || info[1] != deviceHeight;
         } catch (Exception e) {
             return false;
@@ -84,10 +85,14 @@ final class Capture {
     }
 
     /** Returns {width, height, rotation, layerStack} of display 0. */
-    static int[] displayInfo() throws Exception {
+    static int[] displayInfo() throws Exception { return displayInfo(0); }
+
+    /** Returns {width, height, rotation, layerStack} of the given display. */
+    static int[] displayInfo(int id) throws Exception {
         Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
         Object global = dmg.getMethod("getInstance").invoke(null);
-        Object info = dmg.getMethod("getDisplayInfo", int.class).invoke(global, 0);
+        Object info = dmg.getMethod("getDisplayInfo", int.class).invoke(global, id);
+        if (info == null) throw new Exception("display " + id + " is gone");
         Class<?> c = info.getClass();
         return new int[] {
                 c.getField("logicalWidth").getInt(info),
@@ -95,5 +100,28 @@ final class Capture {
                 c.getField("rotation").getInt(info),
                 c.getField("layerStack").getInt(info)
         };
+    }
+
+    /** Prints DISPLAY|id|name|width|height for each extra display a person would want to see
+     *  (glasses, TV, monitor), skipping the phone's own screen and private virtual ones (ours included). */
+    static void listDisplays() {
+        try {
+            Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object global = dmg.getMethod("getInstance").invoke(null);
+            int[] ids = (int[]) dmg.getMethod("getDisplayIds").invoke(global);
+            for (int id : ids) {
+                if (id == 0) continue;
+                Object info = dmg.getMethod("getDisplayInfo", int.class).invoke(global, id);
+                if (info == null) continue;
+                Class<?> c = info.getClass();
+                int flags = c.getField("flags").getInt(info);
+                String name = String.valueOf(c.getField("name").get(info));
+                if ((flags & 4) != 0 || name.startsWith("mirrordock")) continue;   // FLAG_PRIVATE
+                System.out.println("DISPLAY|" + id + "|" + name.replace('|', ' ') + "|"
+                        + c.getField("logicalWidth").getInt(info) + "|" + c.getField("logicalHeight").getInt(info));
+            }
+        } catch (Exception e) {
+            System.out.println("ERROR|" + e);
+        }
     }
 }

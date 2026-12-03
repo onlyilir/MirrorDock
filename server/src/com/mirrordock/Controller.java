@@ -148,10 +148,11 @@ final class Controller {
 
     private void injectEvent(InputEvent e) {
         if (inject == null) return;
-        if (Server.screen != null)
+        int id = displayId;
+        if (Server.screen != null || id != 0)
         {
-            // Own-screen mode: the event must go to that screen. Never let it fall through to the phone's real screen.
-            int id = displayId;
+            // Own-screen mode, or a mirrored external display (glasses, TV): the event must go to that screen.
+            // Never let it fall through to the phone's real screen.
             if (id == 0 || setDisplay == null) return;
             try { setDisplay.invoke(e, id); } catch (Exception ex) { if (injectLogs++ < 3) Server.log("ERROR: can't aim input at screen " + id + ": " + ex); return; }
         }

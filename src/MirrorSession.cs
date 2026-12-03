@@ -30,6 +30,8 @@ namespace MirrorDock
         public string ScreenSpec;     // null = mirror the phone; "app:WxH/dpi:pkg" or "desktop:WxH/dpi" = its own screen
         public string SessionKey { get { return ScreenSpec == null ? Serial : Serial + "#" + ScreenSpec; } }
         public bool IsExtraScreen { get { return ScreenSpec != null; } }
+        public bool IsDisplay { get { return ScreenSpec != null && ScreenSpec.StartsWith("display:"); } }   // glasses / TV / monitor plugged into the phone
+        public bool CropRight { get { return IsDisplay && ScreenSpec.EndsWith(":right"); } }   // PC shows only the right half (one eye of XREAL glasses)
         public bool IsControl { get { return ScreenSpec == "control"; } }   // control mode: no video, the phone gets a mouse + keyboard
         public bool RealKeyboard;          // mirror window sends keys as a real keyboard (games, shortcuts)
         public double CurrentMbps;         // shown in the button bar; changes with auto quality
@@ -72,6 +74,7 @@ namespace MirrorDock
             Started = DateTime.Now;
             Say("Sending engine to phone...");
             await PushEngine(Serial);
+            lock (live) live.Add(this);
             ProcResult r;
 
             socketName = "mirrordock_" + Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -88,7 +91,7 @@ namespace MirrorDock
             string codec = forceJpeg || Opts.Codec == "jpeg" ? "jpeg" : "h264";
             string args = "-s " + Serial + " shell CLASSPATH=" + RemoteJar + " app_process / com.mirrordock.Server " +
                           socketName + " " + Opts.MaxSize + " " + Opts.Quality + " " + Opts.MaxFps + " " + codec + " " +
-                          Opts.BitRate + " " + (AudioOn ? "1" : "0") + " " + (ScreenSpec ?? "none") + " " +
+                          Opts.BitRate + " " + (AudioOn ? "1" : "0") + " " + (ScreenSpec == null ? "none" : CropRight ? ScreenSpec.Substring(0, ScreenSpec.Length - 6) : ScreenSpec) + " " +
                           (Opts.Notifications && ScreenSpec == null ? "1" : "0");
             engine = Process.Start(Adb.Hidden(Adb.AdbPath, args));
             engine.EnableRaisingEvents = true;
@@ -101,12 +104,21 @@ namespace MirrorDock
             Say("Connected (" + (H264 ? "H.264" : "JPEG") + (AudioOn ? ", sound on" : "") + ").");
         }
 
+        // Phones that already got this run's engine. Pushing again would rewrite the file under an engine that is
+        // still running from it (main mirror + glasses window, app windows), which can kill that engine later.
+        static readonly System.Collections.Generic.HashSet<string> pushed = new System.Collections.Generic.HashSet<string>();
+
         public static async Task PushEngine(string serial)
         {
+            lock (pushed) if (pushed.Contains(serial) && AnyRunning(serial)) return;
             string jar = ExtractEngine();
             ProcResult r = await Adb.Run("-s " + serial + " push \"" + jar + "\" " + RemoteJar, 30000);
             if (r.Code != 0) throw new Exception(Friendly(r.All));
+            lock (pushed) pushed.Add(serial);
         }
+
+        static readonly System.Collections.Generic.List<MirrorSession> live = new System.Collections.Generic.List<MirrorSession>();
+        static bool AnyRunning(string serial) { lock (live) return live.Exists(s => s.Serial == serial && s.Running); }
 
         static string ExtractEngine()
         {
@@ -200,6 +212,7 @@ namespace MirrorDock
                     if (data.Length < len) data = new byte[len * 2];
                     ReadFully(st, data, len);
                     bool behind = (flags & 1) == 0 && TrackLag(pts);
+                    if ((flags & 1) == 0) Stats(len, behind);
 
                     if (!H264)
                     {
@@ -465,7 +478,10 @@ namespace MirrorDock
         // ------------------------------------------------------------ lag tracking + auto quality
         readonly Stopwatch clock = Stopwatch.StartNew();
         long minOffset = long.MaxValue, periodMin = long.MaxValue, periodStart, windowStart;
-        int windowFrames, windowBehind, calmWindows;
+        long curSecMin = long.MaxValue, prevSecMin = long.MaxValue, secStart;
+        int windowFrames, windowBehind, calmWindows, holdSeconds;
+        double lateAtCut = -1, beforeCut;   // how late frames were when we last cut quality, and the quality before it
+        DateTime holdUntil;
         public bool AutoQuality = true;
 
         // True when frames arrive late (Wi-Fi congestion or a slow PC): then frames are decoded but not drawn until we catch up.
@@ -476,14 +492,41 @@ namespace MirrorDock
             if (off < minOffset) minOffset = off;
             if (off < periodMin) periodMin = off;
             if (now - periodStart > 30000000L) { if (periodMin != long.MaxValue) minOffset = periodMin; periodMin = long.MaxValue; periodStart = now; }   // follow slow clock drift
-            bool behind = off - minOffset > 150000 || (videoSock != null && videoSock.Available > 256 * 1024);
+            // Short-term baseline: the quickest frame of the last 1-2 seconds. A detailed scene (ground instead of sky)
+            // makes every frame a bit slower to encode and send; that steady extra delay becomes the new normal here.
+            // Before, it counted as "late" against the sky's best and nearly every frame was skipped (a stutter).
+            if (off < curSecMin) curSecMin = off;
+            if (now - secStart > 1000000L) { prevSecMin = curSecMin; curSecMin = long.MaxValue; secStart = now; }
+            long recent = Math.Min(prevSecMin, curSecMin);
+            bool spike = recent != long.MaxValue && off - recent > 150000;       // a sudden hiccup: skip ahead
+            bool farBehind = off - minOffset > 1000000;                        // a real backlog of more than a second
+            if (IsDisplay) spike = false;   // glasses preview: smooth beats 100 ms fresher; only a real backlog is skipped
+            bool behind = spike || farBehind || (videoSock != null && videoSock.Available > 256 * 1024);
             windowFrames++; if (behind) windowBehind++;
             if (now - windowStart > 2000000L) { AdjustQuality(); windowStart = now; windowFrames = 0; windowBehind = 0; }
             return behind;
         }
 
+        // Every 30 s for a glasses / external screen session: frames received, how many were skipped as late, average size.
+        // Written to the log to tell a starved encoder (few frames) from late frames (many skipped).
+        int statFrames, statSkipped; long statBytes, statMaxGap, statLastArrival; DateTime statStart = DateTime.Now;
+        void Stats(int len, bool behind)
+        {
+            if (!IsDisplay) return;
+            long now = clock.ElapsedTicks * 1000L / Stopwatch.Frequency;
+            if (statLastArrival > 0) statMaxGap = Math.Max(statMaxGap, now - statLastArrival);
+            statLastArrival = now;
+            statFrames++; statBytes += len; if (behind) statSkipped++;
+            double secs = (DateTime.Now - statStart).TotalSeconds;
+            if (secs < 30) return;
+            Say(string.Format("Glasses stream: {0:0} fps received, {1} skipped as late, {2:0} KB per frame, longest gap {3} ms",
+                statFrames / secs, statSkipped, statBytes / 1024.0 / Math.Max(1, statFrames), statMaxGap));
+            statFrames = statSkipped = 0; statBytes = 0; statMaxGap = 0; statStart = DateTime.Now;
+        }
+
         void AdjustQuality()
         {
+            // Not for glasses: cutting their bitrate made the encoder drop frames on detailed scenes (30 KB frames).
             if (!AutoQuality || !H264 || IsExtraScreen || windowFrames == 0) return;
             // USB has bandwidth to spare: late frames there come from the phone or the PC, and a lower
             // bitrate only makes the picture worse. Only Wi-Fi phones (serial "ip:port") get turned down.
@@ -491,13 +534,38 @@ namespace MirrorDock
             double max; if (!double.TryParse(Opts.BitRate, out max)) return;
             double cur = CurrentMbps > 0 ? CurrentMbps : max;
             double next = cur;
-            if (windowBehind * 5 > windowFrames) { next = Math.Max(1.5, Math.Round(cur * 0.7, 1)); calmWindows = 0; }
-            else if (windowBehind == 0 && ++calmWindows >= 5 && cur < max) { next = Math.Min(max, Math.Round(cur * 1.25, 1)); calmWindows = 0; }
+            double late = (double)windowBehind / windowFrames;
+            bool phoneBusy = false;
+            if (DateTime.Now < holdUntil) return;   // we found the lag comes from the phone: leave quality alone for now
+            if (late > 0.2)
+            {
+                calmWindows = 0;
+                if (lateAtCut >= 0 && late > lateAtCut * 0.7)
+                {   // the last cut didn't make frames less late: the phone is busy (a game, the encoder), not the
+                    // connection. A lower bitrate only blurs the picture, so put it back and stop cutting for a while.
+                    next = Math.Min(max, beforeCut);
+                    phoneBusy = true;
+                    holdSeconds = Math.Min(300, holdSeconds == 0 ? 60 : holdSeconds * 2);
+                    holdUntil = DateTime.Now.AddSeconds(holdSeconds);
+                    lateAtCut = -1;
+                }
+                else
+                {
+                    lateAtCut = late; beforeCut = cur;
+                    next = Math.Max(1.5, Math.Round(cur * 0.7, 1));
+                }
+            }
+            else
+            {
+                lateAtCut = -1;
+                if (windowBehind == 0 && ++calmWindows >= 5 && cur < max) { next = Math.Min(max, Math.Round(cur * 1.25, 1)); calmWindows = 0; }
+            }
             if (Math.Abs(next - cur) < 0.05) return;
             CurrentMbps = next;
             int bps = (int)(next * 1000000);
             Send(new byte[] { 14, (byte)(bps >> 24), (byte)(bps >> 16), (byte)(bps >> 8), (byte)bps });
-            Say((next < cur ? "Connection slow: lowering quality to " : "Connection good: raising quality to ") + next.ToString("0.#") + " Mbps");
+            if (phoneBusy) Say("Lag is coming from the phone (busy), not the connection: keeping quality at " + next.ToString("0.#") + " Mbps");
+            else Say((next < cur ? "Connection slow: lowering quality to " : "Connection good: raising quality to ") + next.ToString("0.#") + " Mbps");
         }
 
         string lastFromPhone;
@@ -614,6 +682,7 @@ namespace MirrorDock
             if (rotated) Adb.Run("-s " + Serial + " shell settings put system user_rotation 0");
             if (dropped && LastError == null) LastError = "The phone disconnected.";
             if (RecordingChanged != null) RecordingChanged(this);
+            lock (live) live.Remove(this);
             if (Ended != null) Ended(this, dropped);
         }
 

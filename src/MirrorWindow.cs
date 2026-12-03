@@ -81,15 +81,114 @@ namespace MirrorDock
             t.Start();
         }
 
-        // Video thread: the size this frame will be shown at (fits the picture area, keeps the phone's shape).
+        // Video thread: the size this frame will be shown at (fits its pane, keeps the phone's shape).
         Size TargetFor(int fw, int fh)
         {
             nativeW = fw; nativeH = fh;
-            int cw = clientW, ch = clientH;
-            if (cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0) return new Size(Math.Max(1, fw), Math.Max(1, fh));
-            double s = Math.Min((double)cw / fw, (double)ch / fh);
+            Rectangle phone, ext;
+            Panes(clientW, clientH, out phone, out ext);
+            return Fit(fw, fh, phone.Width, phone.Height);
+        }
+
+        static Size Fit(int fw, int fh, int w, int h)
+        {
+            if (w <= 0 || h <= 0 || fw <= 0 || fh <= 0) return new Size(Math.Max(1, fw), Math.Max(1, fh));
+            double s = Math.Min((double)w / fw, (double)h / fh);
             return new Size(Math.Max(1, (int)(fw * s)), Math.Max(1, (int)(fh * s)));
         }
+
+        // ------------------------------------------------------------ v1.3: glasses (or TV/monitor) in the same window
+        // The phone's second display gets its own pane: on top when the phone is sideways (games), on the right
+        // when it's upright. Each pane keeps its picture's shape; clicks go to the pane you click.
+        volatile MirrorSession extra;
+        Bitmap extraFrame;
+        volatile int extraW, extraH;   // the glasses picture's own size (3840x1080 for XREAL glasses: both eyes)
+        Rectangle extraShown;
+        int extraPending;
+        const int Gap = 4;
+
+        public bool HasExtra { get { return extra != null; } }
+        public MirrorSession Extra { get { return extra; } }
+
+        public void AttachExtra(MirrorSession s)
+        {
+            extra = s;
+            var t = new Thread(() => s.ReadVideo(PresentExtra, TargetForExtra)) { IsBackground = true, Name = "video " + s.Name };
+            t.Start();
+            Text = session.Name + " + " + (s.Name.Contains("glasses") ? "glasses" : "external screen") + "  -  MirrorDock";
+        }
+
+        // The glasses session ended (closed, unplugged or dropped): give the whole window back to the phone.
+        public void DetachExtra(MirrorSession s)
+        {
+            if (extra != s) return;
+            extra = null; extraW = extraH = 0;
+            lock (frameLock) { if (extraFrame != null) { extraFrame.Dispose(); extraFrame = null; } }
+            Text = session.Name + "  -  MirrorDock";
+            relayout = true; FitIfNeeded();
+            Invalidate();
+        }
+
+        bool ExtraCrop { get { MirrorSession x = extra; return x != null && x.CropRight; } }
+
+        Size TargetForExtra(int fw, int fh)
+        {
+            bool crop = ExtraCrop;
+            int vw = crop ? fw / 2 : fw;   // what's visible: the right eye only, or everything
+            bool changed = extraW != vw || extraH != fh;
+            extraW = vw; extraH = fh;
+            if (changed) relayout = true;
+            Rectangle phone, ext;
+            Panes(clientW, clientH, out phone, out ext);
+            Size s = Fit(vw, fh, ext.Width, ext.Height);
+            return crop ? new Size(s.Width * 2, s.Height) : s;   // scale both eyes so the right one fits the pane
+        }
+
+        Bitmap PresentExtra(Bitmap bmp)
+        {
+            Bitmap old;
+            lock (frameLock) { if (extra == null) return bmp; old = extraFrame; extraFrame = bmp; }
+            if (Interlocked.Exchange(ref extraPending, 1) == 0)
+            {
+                try { BeginInvoke((Action)(() => { extraPending = 0; FitIfNeeded(); Invalidate(Area); })); } catch { }
+            }
+            return old;
+        }
+
+        bool Stacked { get { return nativeW >= nativeH; } }   // phone sideways: glasses on top; upright: glasses on the right
+
+        // Splits a w x h picture area into the phone pane and the glasses pane (empty when nothing is attached).
+        void Panes(int w, int h, out Rectangle phone, out Rectangle ext)
+        {
+            phone = new Rectangle(0, 0, w, h); ext = Rectangle.Empty;
+            int ew = extraW, eh = extraH, pw = nativeW, ph = nativeH;
+            if (extra == null || ew <= 0 || eh <= 0 || pw <= 0 || ph <= 0) return;
+            double a1 = (double)pw / ph, a2 = (double)ew / eh;
+            if (Stacked)
+            {   // same width: heights in proportion to 1/aspect
+                int gh = (int)((h - Gap) * (1 / a2) / (1 / a1 + 1 / a2));
+                ext = new Rectangle(0, 0, w, gh);
+                phone = new Rectangle(0, gh + Gap, w, h - gh - Gap);
+            }
+            else
+            {   // upright phone next to very wide glasses: the phone gets the full height on the left (at most half
+                // the width), the glasses fill the rest, centred. Same-height panes would make both tiny.
+                int pwid = (int)Math.Min(h * a1, (w - Gap) * 0.5);
+                phone = new Rectangle(0, 0, pwid, h);
+                ext = new Rectangle(pwid + Gap, 0, w - pwid - Gap, h);
+            }
+        }
+
+        // The whole picture's natural size in phone pixels (phone + glasses at the same scale), for window sizing.
+        void CombinedNative(out int w, out int h)
+        {
+            w = nativeW; h = nativeH;
+            int ew = extraW, eh = extraH;
+            if (extra == null || ew <= 0 || eh <= 0 || w <= 0 || h <= 0) return;
+            if (Stacked) h += Gap + (int)((double)w * eh / ew);
+            else w += Gap + (int)(h * 0.5 * ew / eh);   // glasses about half the phone's height
+        }
+        bool relayout;
 
         // Video thread: swap in a new frame, give back the old one for reuse.
         Bitmap Present(Bitmap bmp)
@@ -116,16 +215,19 @@ namespace MirrorDock
 
         void FitIfNeeded()
         {
-            int fw = nativeW, fh = nativeH;
-            if (fw <= 0) return;
+            if (nativeW <= 0) return;
             bool first = lastFw == 0;
-            bool rotated = (!first && (fw > fh) != (lastFw > lastFh)) || (first && sized);  // a saved size still gets the phone's shape
-            lastFw = fw; lastFh = fh;
+            bool rotated = (!first && (nativeW > nativeH) != (lastFw > lastFh)) || (first && sized);  // a saved size still gets the phone's shape
+            lastFw = nativeW; lastFh = nativeH;
+            bool fresh = false;
+            if (relayout) { relayout = false; rotated = true; fresh = true; }   // glasses added or removed: fit the new shape to the screen
+            int fw, fh;
+            CombinedNative(out fw, out fh);
             if (WindowState != FormWindowState.Normal || fullscreen || (sized && !rotated)) return;
             Rectangle wa = Screen.FromControl(this).WorkingArea;
             double scale;
             Rectangle a = Area;
-            if (sized && rotated)
+            if (sized && rotated && !fresh)
             {   // keep roughly the same size, just turn it
                 scale = Math.Min((double)Math.Max(a.Width, a.Height) / Math.Max(fw, fh), Math.Min(wa.Height * 0.9 / fh, (wa.Width * 0.9 - BarW) / fw));
             }
@@ -145,7 +247,9 @@ namespace MirrorDock
             {
                 var r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
                 Size chrome = Size - ClientSize;
-                double aspect = (double)nativeW / nativeH;
+                int nw, nh;
+                CombinedNative(out nw, out nh);   // phone alone, or phone + glasses
+                double aspect = (double)nw / nh;
                 int edge = m.WParam.ToInt32();
                 int cw = r.Right - r.Left - chrome.Width - BarW, ch = r.Bottom - r.Top - chrome.Height;
                 if (edge == 1 || edge == 2)          // left/right edge: width leads
@@ -189,33 +293,22 @@ namespace MirrorDock
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                     return;
                 }
-                double scale = Math.Min((double)a.Width / frame.Width, (double)a.Height / frame.Height);
-                int w = (int)(frame.Width * scale), h = (int)(frame.Height * scale);
-                if (Math.Abs(w - frame.Width) <= 1 && Math.Abs(h - frame.Height) <= 1) { w = frame.Width; h = frame.Height; }   // rounding only
-                shown = new Rectangle((a.Width - w) / 2, (a.Height - h) / 2, w, h);
-                using (var black = new SolidBrush(Color.Black))
+                Rectangle phonePane, extPane;
+                Panes(a.Width, a.Height, out phonePane, out extPane);
+                using (var black = new SolidBrush(Color.Black)) g.FillRectangle(black, a);   // bars and the gap between panes
+                shown = DrawPane(g, frame, phonePane);
+                if (extPane.Width > 0)
                 {
-                    g.FillRectangle(black, 0, 0, a.Width, shown.Top);
-                    g.FillRectangle(black, 0, shown.Bottom, a.Width, a.Height - shown.Bottom);
-                    g.FillRectangle(black, 0, 0, shown.Left, a.Height);
-                    g.FillRectangle(black, shown.Right, 0, a.Width - shown.Right, a.Height);
-                }
-                bool drawn;
-                IntPtr hdc = g.GetHdc();
-                try { drawn = Blit.Draw(hdc, frame, shown); }   // fast path: plain GDI, about 1 ms even fullscreen
-                finally { g.ReleaseHdc(hdc); }
-                if (!drawn)
-                {
-                    g.CompositingMode = CompositingMode.SourceCopy;
-                    if (frame.Width == w && frame.Height == h) g.DrawImageUnscaled(frame, shown.X, shown.Y);
+                    if (extraFrame != null) extraShown = ExtraCrop ? DrawPane(g, extraFrame, extPane, extraFrame.Width - extraFrame.Width / 2, extraFrame.Width / 2)
+                                                                   : DrawPane(g, extraFrame, extPane);
                     else
-                    {   // only for a moment while resizing, until the next frame arrives at the new size
-                        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                        g.PixelOffsetMode = PixelOffsetMode.Half;
-                        g.DrawImage(frame, shown);
+                    {
+                        extraShown = Rectangle.Empty;
+                        TextRenderer.DrawText(g, "Connecting to the glasses...", Theme.Ui, extPane, Color.FromArgb(150, 158, 172),
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                     }
-                    g.CompositingMode = CompositingMode.SourceOver;
                 }
+                else extraShown = Rectangle.Empty;
             }
             if (overlay != null && DateTime.Now < overlayUntil)
             {
@@ -244,6 +337,31 @@ namespace MirrorDock
         }
         int paints, fsSeconds; long paintTicks, paintStart;
 
+        // Draws a ready-sized frame centred in its pane; returns where it went.
+        static Rectangle DrawPane(Graphics g, Bitmap bmp, Rectangle pane) { return DrawPane(g, bmp, pane, 0, bmp.Width); }
+
+        // Same, for columns srcX..srcX+srcW of the frame only (the right eye of the glasses).
+        static Rectangle DrawPane(Graphics g, Bitmap bmp, Rectangle pane, int srcX, int srcW)
+        {
+            double scale = Math.Min((double)pane.Width / srcW, (double)pane.Height / bmp.Height);
+            int w = (int)(srcW * scale), h = (int)(bmp.Height * scale);
+            if (Math.Abs(w - srcW) <= 1 && Math.Abs(h - bmp.Height) <= 1) { w = srcW; h = bmp.Height; }   // rounding only
+            var r = new Rectangle(pane.X + (pane.Width - w) / 2, pane.Y + (pane.Height - h) / 2, w, h);
+            bool drawn;
+            IntPtr hdc = g.GetHdc();
+            try { drawn = Blit.Draw(hdc, bmp, r, srcX, srcW); }   // fast path: plain GDI, about 1 ms even fullscreen
+            finally { g.ReleaseHdc(hdc); }
+            if (!drawn)
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(bmp, r, new Rectangle(srcX, 0, srcW, bmp.Height), GraphicsUnit.Pixel);
+                g.CompositingMode = CompositingMode.SourceOver;
+            }
+            return r;
+        }
+
         public string Fps { get { return fpsText; } }
 
         protected override void OnResize(EventArgs e)
@@ -254,25 +372,38 @@ namespace MirrorDock
         }
 
         // ------------------------------------------------------------ mouse -> touch
-        bool ToDevice(Point p, out int x, out int y)
+        // Which session a point belongs to: the glasses pane goes to the glasses, everything else to the phone.
+        MirrorSession SessionAt(Point p)
+        {
+            MirrorSession x = extra;
+            return x != null && extraShown.Contains(p) ? x : session;
+        }
+
+        bool ToDevice(MirrorSession s, Point p, out int x, out int y)
         {
             x = y = 0;
-            if (shown.Width <= 0 || session.DevW <= 0) return false;
-            double fx = (p.X - shown.Left) / (double)shown.Width, fy = (p.Y - shown.Top) / (double)shown.Height;
+            Rectangle r = s == session ? shown : extraShown;
+            if (r.Width <= 0 || s.DevW <= 0) return false;
+            double fx = (p.X - r.Left) / (double)r.Width, fy = (p.Y - r.Top) / (double)r.Height;
             fx = Math.Max(0, Math.Min(0.9999, fx)); fy = Math.Max(0, Math.Min(0.9999, fy));
-            x = (int)(fx * session.DevW); y = (int)(fy * session.DevH);
-            return p.X >= shown.Left && p.X < shown.Right && p.Y >= shown.Top && p.Y < shown.Bottom;
+            if (s != session && s.CropRight) x = s.DevW - s.DevW / 2 + (int)(fx * (s.DevW / 2));   // right eye: right half of the display
+            else x = (int)(fx * s.DevW);
+            y = (int)(fy * s.DevH);
+            return p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
         }
+
+        MirrorSession dragTarget;   // a drag stays with the pane it started in
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             int x, y;
-            if (e.Button == MouseButtons.Left && ToDevice(e.Location, out x, out y))
+            MirrorSession s = SessionAt(e.Location);
+            if (e.Button == MouseButtons.Left && ToDevice(s, e.Location, out x, out y))
             {
-                mouseDown = true; Capture = true;
+                mouseDown = true; Capture = true; dragTarget = s;
                 pinching = (ModifierKeys & Keys.Control) != 0;
-                if (pinching) session.Pinch(0, x, y); else session.Touch(0, x, y);
+                if (pinching) s.Pinch(0, x, y); else s.Touch(0, x, y);
             }
             else if (e.Button == MouseButtons.Right) session.Key(KC_BACK);
             else if (e.Button == MouseButtons.Middle) session.Key(3);
@@ -283,20 +414,22 @@ namespace MirrorDock
         {
             base.OnMouseMove(e);
             int x, y;
-            if (!mouseDown) return;
-            ToDevice(e.Location, out x, out y);
-            if (pinching) session.Pinch(2, x, y); else session.Touch(2, x, y);
+            MirrorSession s = dragTarget;
+            if (!mouseDown || s == null) return;
+            ToDevice(s, e.Location, out x, out y);
+            if (pinching) s.Pinch(2, x, y); else s.Touch(2, x, y);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
             int x, y;
-            if (mouseDown && e.Button == MouseButtons.Left)
+            MirrorSession s = dragTarget;
+            if (mouseDown && e.Button == MouseButtons.Left && s != null)
             {
-                mouseDown = false; Capture = false;
-                ToDevice(e.Location, out x, out y);
-                if (pinching) session.Pinch(1, x, y); else session.Touch(1, x, y);
+                mouseDown = false; Capture = false; dragTarget = null;
+                ToDevice(s, e.Location, out x, out y);
+                if (pinching) s.Pinch(1, x, y); else s.Touch(1, x, y);
                 pinching = false;
             }
         }
@@ -305,11 +438,12 @@ namespace MirrorDock
         {
             base.OnMouseWheel(e);
             int x, y;
-            if (ToDevice(e.Location, out x, out y))
+            MirrorSession s = SessionAt(e.Location);
+            if (ToDevice(s, e.Location, out x, out y))
             {
                 bool shift = (ModifierKeys & Keys.Shift) != 0;
                 float amount = e.Delta / 120f;
-                session.Scroll(x, y, shift ? -amount : 0, shift ? 0 : amount);
+                s.Scroll(x, y, shift ? -amount : 0, shift ? 0 : amount);
             }
         }
 
@@ -438,13 +572,19 @@ namespace MirrorDock
         {
             if (WindowState == FormWindowState.Normal && !fullscreen) main.SaveWindow(session.Serial + (session.IsExtraScreen ? "#extra" : ""), Bounds);
             ReleaseKeys();
+            MirrorSession x = extra;
+            if (x != null) x.Stop();   // the glasses pane closes with the window
             session.Stop();
             base.OnFormClosing(e);
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) lock (frameLock) { if (frame != null) { frame.Dispose(); frame = null; } }
+            if (disposing) lock (frameLock)
+            {
+                if (frame != null) { frame.Dispose(); frame = null; }
+                if (extraFrame != null) { extraFrame.Dispose(); extraFrame = null; }
+            }
             base.Dispose(disposing);
         }
     }

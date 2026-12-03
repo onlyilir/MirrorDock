@@ -25,8 +25,10 @@ import java.nio.ByteBuffer;
  *   adb shell CLASSPATH=/data/local/tmp/mirrordock.jar app_process / com.mirrordock.Server
  *       <socket> <maxSize> <jpegQuality> <fps> <codec h264|jpeg> <bitrateMbps> <audio 0|1> <screen spec|-> <notifications 0|1>
  *   ... com.mirrordock.Server --list-apps      (prints APP|package|label lines and exits)
+ *   ... com.mirrordock.Server --list-displays  (prints DISPLAY|id|name|w|h for glasses, TVs, monitors and exits)
  *
- * Screen spec: "-" mirrors the phone; "app:WxH/dpi:package" opens one app on its own screen; "desktop:WxH/dpi" a second screen.
+ * Screen spec: "-" mirrors the phone; "app:WxH/dpi:package" opens one app on its own screen; "desktop:WxH/dpi" a second screen;
+ *   "display:N" copies another display of the phone (XREAL glasses, TV, monitor) and sends input there.
  * Sockets, accepted in order: video, control, then audio (only when audio=1).
  * Video (phone -> PC): "MDK2", byte codec (0 jpeg, 1 h264), then packets:
  *   int length, int deviceW, int deviceH, int frameW, int frameH, long ptsUs, byte flags (1 config, 2 keyframe), data
@@ -47,6 +49,7 @@ public final class Server {
         try { Looper.prepareMainLooper(); } catch (Throwable ignored) { }
         Workarounds.apply();
         if (args.length > 0 && args[0].equals("--list-apps")) { VirtualScreen.listApps(); System.exit(0); }
+        if (args.length > 0 && args[0].equals("--list-displays")) { Capture.listDisplays(); System.exit(0); }
 
         String socketName = args.length > 0 ? args[0] : "mirrordock";
         int maxSize = arg(args, 1, 1280);
@@ -55,8 +58,14 @@ public final class Server {
         boolean h264 = args.length <= 4 || !"jpeg".equals(args[4]);
         int bitrate = arg(args, 5, 8) * 1000000;
         boolean audio = arg(args, 6, 0) == 1;
-        controlOnly = args.length > 7 && args[7].equals("control");
-        try { screen = controlOnly ? null : VirtualScreen.parse(args.length > 7 ? args[7] : "-"); } catch (Exception e) { log("ERROR: bad screen spec"); }
+        String spec = args.length > 7 ? args[7] : "-";
+        int showDisplay = 0;   // "display:N" = copy another display of the phone (XREAL glasses, TV, monitor)
+        if (spec.startsWith("display:")) {
+            try { showDisplay = Integer.parseInt(spec.substring(8)); } catch (Exception e) { log("ERROR: bad display number"); }
+            spec = "-";
+        }
+        controlOnly = spec.equals("control");
+        try { screen = controlOnly ? null : VirtualScreen.parse(spec); } catch (Exception e) { log("ERROR: bad screen spec"); }
         boolean notifications = arg(args, 8, 0) == 1;
         if (screen != null) h264 = true;   // separate screens always use the encoder
 
@@ -66,6 +75,11 @@ public final class Server {
 
         final Capture capture = new Capture();
         final Controller controller = new Controller();
+        if (showDisplay != 0) {
+            capture.displayId = showDisplay;
+            controller.setDisplayId(showDisplay);   // clicks go to that display, not the phone screen
+            log("Showing display " + showDisplay);
+        }
         Runtime.getRuntime().addShutdownHook(new Thread() {
             @Override public void run() { capture.release(); if (screen != null) screen.release(); controller.restore(); }
         });
@@ -93,7 +107,7 @@ public final class Server {
             }, "control");
             ct.setDaemon(true);
             ct.start();
-            if (screen == null) controller.startClipboardWatch();
+            if (screen == null && showDisplay == 0) controller.startClipboardWatch();   // the main mirror already syncs the clipboard
             if (notifications && screen == null) Notifications.startThread(new Notifications.Sink() {
                 @Override public void send(String pkg, String app, String title, String text) {
                     controller.sendToPc(2, pkg, app, title, text);

@@ -12,7 +12,7 @@ namespace MirrorDock
 {
     class MainForm : Form
     {
-        public const string Version = "1.2.2";
+        public const string Version = "1.3.0";
 
         readonly AppSettings settings = AppSettings.Load();
         readonly Dictionary<string, MirrorSession> sessions = new Dictionary<string, MirrorSession>();
@@ -91,7 +91,7 @@ namespace MirrorDock
         }
 
         // ------------------------------------------------------------ layout
-        PillButton wifiBtn, controlBtn, filesBtn, moreBtn;
+        PillButton wifiBtn, controlBtn, filesBtn, moreBtn, glassesBtn;
         Label tipLabel;
         int tipIndex;
         int hoverDevice = -1;
@@ -171,6 +171,12 @@ namespace MirrorDock
             startBtn = new PillButton("Mirror", true) { Glyph = "", Bounds = new Rectangle(14, 268, 312, 48) };
             startBtn.Click += (s, e) => ToggleSelected();
             phones.Controls.Add(startBtn);
+            // Shown only while the selected phone has glasses (or a TV/monitor) plugged in.
+            glassesBtn = new PillButton("Show glasses screen", false) { Glyph = "", Bounds = new Rectangle(14, 222, 312, 38), Visible = false };
+            glassesBtn.Click += (s, e) => ToggleGlasses();
+            tips.SetToolTip(glassesBtn, "Shows what's on the glasses (or TV/monitor) plugged into the phone, in its own window next to the mirror.");
+            phones.Controls.Add(glassesBtn);
+            glassesBtn.BringToFront();
             controlBtn = new PillButton("Control", false) { Glyph = "", Bounds = new Rectangle(14, 324, 100, 36) };
             controlBtn.Click += (s, e) => { Device d = Selected(); if (d != null) StartControl(d); };
             tips.SetToolTip(controlBtn, "Control mode: use the PC's mouse and keyboard on the phone, with no mirror window (no lag). Ctrl+Alt gives them back.");
@@ -570,6 +576,7 @@ namespace MirrorDock
                     Device auto = devices.FirstOrDefault(d => d.Ready && (AutoMirror == "*" || d.Serial == AutoMirror));
                     if (auto != null) { AutoMirror = null; StartMirror(auto.Serial, NameOf(auto), OptionsFor(auto.Serial)); }
                 }
+                CheckExternal(Selected());
                 if (!firstRefreshDone)
                 {
                     firstRefreshDone = true;
@@ -631,6 +638,18 @@ namespace MirrorDock
             using (var path = Theme.Rounded(pill, 10 * sc))
             using (var br = new SolidBrush(d.IsWifi ? Color.FromArgb(45, Theme.Accent) : Theme.Field)) g.FillPath(br, path);
             TextRenderer.DrawText(g, link, Theme.Small, Rectangle.Round(pill), d.IsWifi ? Theme.Accent : Theme.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            // "Glasses" pill under it while glasses / a TV / a monitor are plugged into the phone
+            string ext = ExternalLabel(d.Serial);
+            if (ext != null)
+            {
+                string word = char.ToUpper(ext[0]) + ext.Substring(1);
+                Size gs = TextRenderer.MeasureText(word, Theme.Small);
+                var gp = new RectangleF(r.Right - gs.Width - 22 * sc, r.Y + 35 * sc, gs.Width + 12 * sc, 20 * sc);
+                using (var path = Theme.Rounded(gp, 10 * sc))
+                using (var br = new SolidBrush(Color.FromArgb(45, Theme.Green))) g.FillPath(br, path);
+                TextRenderer.DrawText(g, word, Theme.Small, Rectangle.Round(gp), Theme.Green, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
         }
 
         ContextMenuStrip DeviceMenu()
@@ -642,6 +661,23 @@ namespace MirrorDock
             m.Items.Add("Control with mouse && keyboard (no mirror)", null, (s, e) => StartControl(d));
             m.Items.Add("Open an app in its own window...", null, (s, e) => OpenAppWindow(d));
             m.Items.Add("Open a second screen (desktop)", null, (s, e) => OpenSecondScreen(d));
+            m.Items.Add("Show glasses / external screen", null, (s, e) =>
+            {
+                if (!d.Ready) { Status("Connect the phone first.", true); return; }
+                ShowExternalScreens(d.Serial, NameOf(d), false);
+            });
+            bool autoExt = AutoExternal;
+            m.Items.Add(new ToolStripMenuItem("Open glasses / external screen with the mirror", null, (s, e) => settings.Set("AutoExternal", autoExt ? "0" : "1")) { Checked = autoExt });
+            bool oneEye = GlassesOneEye;
+            m.Items.Add(new ToolStripMenuItem("Glasses: show the right eye only", null, (s, e) => settings.Set("GlassesOneEye", oneEye ? "0" : "1")) { Checked = oneEye });
+            var gp = new ToolStripMenuItem("Glasses picture");
+            string curPic = settings.Get("GlassesPicture", "balanced");
+            foreach (var choice in new[] { new[] { "smooth", "Smooth (steady 30 fps, softer)" }, new[] { "balanced", "Balanced" }, new[] { "sharp", "Sharp (sharpest, fewer fps in heavy games)" } })
+            {
+                string val = choice[0];
+                gp.DropDownItems.Add(new ToolStripMenuItem(choice[1], null, (s, e) => SetGlassesPicture(d.Serial, NameOf(d), val)) { Checked = curPic == val });
+            }
+            m.Items.Add(gp);
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("Rename...", null, (s, e) => RenameDevice());
             var prof = new ToolStripMenuItem("Always use profile");
@@ -787,6 +823,16 @@ namespace MirrorDock
             startBtn.Invalidate();
             bool ready = d != null && d.Ready;
             controlBtn.Enabled = ready; filesBtn.Enabled = ready; moreBtn.Enabled = d != null;
+            string ext = d == null ? null : ExternalLabel(d.Serial);
+            bool extLive = d != null && sessions.Values.Any(x => x.Serial == d.Serial && x.IsDisplay && x.Running);
+            bool showGlasses = extLive || (ready && ext != null);
+            if (glassesBtn.Visible != showGlasses)
+            {
+                glassesBtn.Visible = showGlasses;
+                deviceList.Height = showGlasses ? 174 : 218;   // make room for the button under the phone list
+            }
+            glassesBtn.Text = (extLive ? "Close " : "Show ") + (ext ?? "glasses") + " screen";
+            glassesBtn.Invalidate();
             wifiBtn.Text = d != null && d.IsWifi ? "Turn off Wi-Fi" : "Make wireless";
             tips.SetToolTip(wifiBtn, d != null && d.IsWifi
                 ? "Stops Wi-Fi debugging on this phone and closes its network port. Plug in USB to use Wi-Fi again."
@@ -826,6 +872,21 @@ namespace MirrorDock
         {
             if (!File.Exists(Adb.AdbPath)) { Status("adb.exe is missing. Use Help > Change adb folder.", true); return; }
             if (screenSpec == null && IsLive(serial)) return;
+            if (screenSpec == null && AutoExternal && !extScreens.ContainsKey(serial))
+            {   // not checked yet (e.g. MirrorDock was started with --mirror): look for glasses before choosing settings
+                List<string> names = await ExternalNames(serial);
+                if (names != null) extScreens[serial] = names;
+            }
+            if (screenSpec == null && AutoExternal && ExternalLabel(serial) != null)
+            {   // Glasses plugged in: the phone is busy drawing a game for them. Its own screen is usually just the
+                // controller, so mirror it lighter (10 fps, 1280) to leave the phone room for the game and the glasses.
+                o = o.Clone();
+                int max, fps;
+                if (!int.TryParse(o.MaxSize, out max) || max == 0 || max > 1280) o.MaxSize = "1280";
+                // In XREAL games the phone screen is just the controller: 10 fps is plenty, and the graphics time it
+                // frees goes to copying the glasses (the phone redraws them for us on a GPU busy with the game).
+                if (!int.TryParse(o.MaxFps, out fps) || fps > 10) o.MaxFps = "10";
+            }
             var s = new MirrorSession { Serial = serial, Name = name, Opts = o, ScreenSpec = screenSpec };
             s.PhoneNotification += (ss, app, title, text) => BeginInvokeSafe(() => ShowPhoneNotification(ss, app, title, text));
             if (screenSpec == null) wifiLastUsed[serial] = DateTime.Now;
@@ -839,8 +900,15 @@ namespace MirrorDock
             UpdateStartButton();
             Status("Starting " + name + "...", false);
 
+            // Glasses / TV of a phone that's already mirroring: show it inside that phone's window instead of a new one.
+            MirrorSession host = null;
+            if (s.IsDisplay)
+            {
+                MirrorSession m;
+                if (sessions.TryGetValue(serial, out m) && m.Running && m.Win != null && !m.Win.IsDisposed && !m.Win.HasExtra) host = m;
+            }
             if (s.IsControl) { s.Bar = new ControlBar(s); s.Bar.Show(); }   // control mode: no mirror window
-            else { s.Win = new MirrorWindow(this, s); s.Win.Show(); }
+            else if (host == null) { s.Win = new MirrorWindow(this, s); s.Win.Show(); }
             try { await s.Start(screenSpec == null && forceJpeg.Contains(serial)); }
             catch (Exception ex)
             {
@@ -855,11 +923,17 @@ namespace MirrorDock
                 deviceList.Invalidate();
                 return;
             }
-            s.Win.StartReading();   // the window also shows its built-in button bar
+            if (host != null)
+            {
+                if (host.Running && host.Win != null && !host.Win.IsDisposed) host.Win.AttachExtra(s);
+                else { s.Stop(); return; }   // the phone's window closed while the glasses were connecting
+            }
+            else s.Win.StartReading();   // the window also shows its built-in button bar
             if (o.ScreenOff && !o.ViewOnly) { await Task.Delay(1200); s.ScreenPower(false); }
             Status(name + " is mirroring" + (s.H264 ? "" : " (compatibility mode)") + ".", false);
             deviceList.Invalidate();
             UpdateStartButton();
+            if (screenSpec == null && AutoExternal) ShowExternalScreens(serial, name, true);   // glasses plugged in: show them too
         }
 
         void OnEnded(MirrorSession s, bool dropped)
@@ -870,9 +944,17 @@ namespace MirrorDock
             if (s.IsExtraScreen)
             {
                 if (s.Win != null && !s.Win.IsDisposed) s.Win.Close();
+                if (s.IsDisplay)
+                {   // take the glasses pane out of the phone's window, and bring it back if the link just dropped
+                    MirrorSession host;
+                    bool hostLive = sessions.TryGetValue(s.Serial, out host) && host.Running && host.Win != null && !host.Win.IsDisposed;
+                    if (hostLive) host.Win.DetachExtra(s);
+                    if (hostLive && dropped && !quitting) RetryGlasses(s.Serial, s.Name.Split(new[] { " - " }, StringSplitOptions.None)[0]);
+                }
                 MirrorSession cur;
                 if (sessions.TryGetValue(s.SessionKey, out cur) && cur == s) sessions.Remove(s.SessionKey);
                 if (s.LastError != null && (DateTime.Now - s.Started).TotalSeconds < 8) Status(s.Name + ": " + s.LastError, true); else Status(s.Name + " closed.", false);
+                UpdateStartButton();   // the glasses button goes back to "Show"
                 return;
             }
             if (s.Win != null && !s.Win.IsDisposed) s.Win.Close();
@@ -973,6 +1055,168 @@ namespace MirrorDock
             o.Audio = false; o.ScreenOff = false; o.Notifications = false; o.Fullscreen = false;
             StartMirror(d.Serial, NameOf(d) + " - second screen", o, "desktop:1920x1080/240");
             Status("Opening a second screen on " + NameOf(d) + ". Its home screen appears in the new window (works best on Android 13+).", false);
+        }
+
+        // ------------------------------------------------------------ v1.3: glasses, TV or monitor plugged into the phone
+        bool AutoExternal { get { return settings.Get("AutoExternal", "1") == "1"; } }
+
+        // Names of the extra displays each phone has right now (filled by CheckExternal, a light poll of the selected phone).
+        readonly Dictionary<string, List<string>> extScreens = new Dictionary<string, List<string>>();
+        DateTime lastExtCheck;
+        bool checkingExt;
+
+        // "glasses" (XREAL glasses show up as an HDMI screen), "external" for anything else, null if nothing is plugged in.
+        string ExternalLabel(string serial)
+        {
+            List<string> names;
+            if (!extScreens.TryGetValue(serial, out names) || names.Count == 0) return null;
+            return names.Any(n => n.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0) ? "glasses" : "external";
+        }
+
+        // Names of the phone's extra displays (quick: no engine needed), or null if adb didn't answer.
+        static async Task<List<string>> ExternalNames(string serial)
+        {
+            ProcResult r = await Adb.Run("-s " + serial + " shell \"dumpsys display | grep mBaseDisplayInfo\"", 8000);
+            if (r.Code != 0) return null;
+            var names = new List<string>();
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(r.Out, "DisplayInfo\\{\"([^\"]*)\", displayId (\\d+)([^\\r\\n]*)"))
+            {
+                string name = m.Groups[1].Value;
+                if (m.Groups[2].Value == "0" || name.StartsWith("mirrordock") || m.Groups[3].Value.Contains("FLAG_PRIVATE")) continue;
+                names.Add(name);
+            }
+            return names;
+        }
+
+        bool GlassesOneEye { get { return settings.Get("GlassesOneEye", "1") == "1"; } }
+
+        // How wide the phone copies the glasses screen (both eyes). Measured on a Beam Pro running a heavy game:
+        // 960 = steady 30 fps but soft, 1280 = sharper at 20-30 fps, 1600 = sharpest at ~18 fps on detailed scenes.
+        int GlassesCapture
+        {
+            get
+            {
+                switch (settings.Get("GlassesPicture", "balanced")) { case "smooth": return 960; case "sharp": return 1600; default: return 1280; }
+            }
+        }
+
+        void SetGlassesPicture(string serial, string name, string value)
+        {
+            settings.Set("GlassesPicture", value);
+            var open = sessions.Values.Where(x => x.Serial == serial && x.IsDisplay && x.Running).ToList();
+            if (open.Count == 0) return;
+            foreach (var x in open) x.Stop();   // restart just the glasses picture with the new size
+            RestartGlassesSoon(serial, name);
+        }
+
+        async void RestartGlassesSoon(string serial, string name)
+        {
+            await Task.Delay(1500);
+            ShowExternalScreens(serial, name, false);
+        }
+
+        async void CheckExternal(Device d)
+        {
+            if (d == null || !d.Ready || checkingExt || (DateTime.Now - lastExtCheck).TotalSeconds < 4) return;
+            checkingExt = true; lastExtCheck = DateTime.Now;
+            try
+            {
+                List<string> names = await ExternalNames(d.Serial);
+                if (names == null) return;
+                List<string> old;
+                bool had = extScreens.TryGetValue(d.Serial, out old) && old.Count > 0;
+                extScreens[d.Serial] = names;
+                if (had != names.Count > 0)
+                {
+                    deviceList.Invalidate();
+                    UpdateStartButton();
+                    if (names.Count > 0)
+                    {
+                        MirrorSession m;
+                        if (AutoExternal && sessions.TryGetValue(d.Serial, out m) && m.Running && m.Win != null && !m.Win.HasExtra)
+                            ShowExternalScreens(d.Serial, NameOf(d), true);   // plugged in while mirroring: add them to the window
+                        else Status(NameOf(d) + ": " + ExternalLabel(d.Serial) + " connected. Click \"Show " + ExternalLabel(d.Serial) + " screen\" to see it.", false);
+                    }
+                }
+            }
+            catch { }
+            finally { checkingExt = false; }
+        }
+
+        // The glasses link dropped while the phone is still mirroring: try again a few times (not if they were unplugged:
+        // ShowExternalScreens only opens displays the phone still has).
+        readonly Dictionary<string, List<DateTime>> glassesRetries = new Dictionary<string, List<DateTime>>();
+        async void RetryGlasses(string serial, string name)
+        {
+            List<DateTime> tries;
+            if (!glassesRetries.TryGetValue(serial, out tries)) glassesRetries[serial] = tries = new List<DateTime>();
+            tries.RemoveAll(t => (DateTime.Now - t).TotalMinutes > 2);
+            if (tries.Count >= 4) { Status(name + ": the glasses keep dropping. Click \"Show glasses screen\" to try again.", true); return; }
+            tries.Add(DateTime.Now);
+            await Task.Delay(2500);
+            MirrorSession host;
+            if (quitting || !sessions.TryGetValue(serial, out host) || !host.Running) return;
+            Log(name, "Glasses picture dropped: reconnecting");
+            ShowExternalScreens(serial, name, true);
+        }
+
+        void ToggleGlasses()
+        {
+            Device d = Selected();
+            if (d == null) return;
+            var open = sessions.Values.Where(x => x.Serial == d.Serial && x.IsDisplay && x.Running).ToList();
+            if (open.Count > 0) { foreach (var x in open) x.Stop(); }
+            else if (!d.Ready) Status("Connect the phone first.", true);
+            else ShowExternalScreens(d.Serial, NameOf(d), false);
+        }
+
+        // Displays the phone has besides its own screen: {id, name, width, height}.
+        static async Task<List<Tuple<int, string, int, int>>> ExternalDisplays(string serial)
+        {
+            var list = new List<Tuple<int, string, int, int>>();
+            try
+            {
+                await MirrorSession.PushEngine(serial);
+                ProcResult r = await Adb.Run("-s " + serial + " shell CLASSPATH=/data/local/tmp/mirrordock.jar app_process / com.mirrordock.Server --list-displays", 20000);
+                foreach (string line in r.Out.Split('\n'))
+                {
+                    string[] p = line.Trim().Split('|');
+                    int id, w, h;
+                    if (p.Length >= 5 && p[0] == "DISPLAY" && int.TryParse(p[1], out id) && int.TryParse(p[3], out w) && int.TryParse(p[4], out h))
+                        list.Add(Tuple.Create(id, p[2], w, h));
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        // Opens a window for each external display (XREAL glasses show up as "HDMI Screen"). Clicks in it go to that display.
+        async void ShowExternalScreens(string serial, string name, bool quiet)
+        {
+            var list = await ExternalDisplays(serial);
+            if (list.Count == 0)
+            {
+                if (!quiet) Status("No glasses, TV or monitor is plugged into " + name + ".", true);
+                return;
+            }
+            foreach (var x in list)
+            {
+                bool glasses = x.Item2.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool oneEye = glasses && GlassesOneEye;   // XREAL glasses show both eyes side by side: the right one is enough
+                string spec = "display:" + x.Item1 + (oneEye ? ":right" : "");
+                string idPrefix = "display:" + x.Item1;
+                if (sessions.Values.Any(v => v.Serial == serial && v.Running && v.IsDisplay && (v.ScreenSpec == idPrefix || v.ScreenSpec.StartsWith(idPrefix + ":")))) continue;
+                Options o = OptionsFor(serial).Clone();
+                o.Audio = false; o.ScreenOff = false; o.Notifications = false; o.Fullscreen = false;
+                // A second full-size stream chokes Wi-Fi (and the phone's encoder): keep this one light.
+                // Glasses are 3840x1080 (both eyes side by side). The phone is busy drawing the game for them, and every
+                // pixel we copy and encode competes with it, so keep this small: both eyes at 1600 (one eye shows as 800), or 1280.
+                int max, mbps, fps, cap = GlassesCapture;   // Smooth 960 / Balanced 1280 / Sharp 1600 (More > Glasses picture)
+                if (!int.TryParse(o.MaxSize, out max) || max == 0 || max > cap) o.MaxSize = cap.ToString();
+                o.BitRate = "8";   // fixed: detailed scenes need ~30 KB frames, 30 x 30 KB = 7 Mbps; less and the encoder drops frames
+                if (!int.TryParse(o.MaxFps, out fps) || fps > 30) o.MaxFps = "30";   // a second view: 30 fps halves the load on Wi-Fi and the phone
+                StartMirror(serial, name + " - " + (x.Item2.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0 ? "glasses / external screen" : x.Item2), o, spec);
+            }
         }
 
         void ShowPhoneNotification(MirrorSession s, string app, string title, string text)

@@ -20,6 +20,7 @@ Plug in your phone (or connect over Wi-Fi), click **Start mirroring**, and your 
 - **Drag and drop.** Drop an APK to install it, or drop any other file to send it to the phone's Download folder.
 - **Phone file browser:** browse storage, copy to the PC (or drag out), send files, make folders, delete.
 - **Open any app in its own window**, on a separate screen, so you can keep using the phone normally. Or open a whole **second screen** (on Samsung it becomes a DeX-style desktop).
+- **XREAL glasses, TV or monitor plugged into the phone:** see it in the same window as the phone (on the right, or on top when the phone is sideways). For XREAL glasses it shows the right eye only, and **More > Glasses picture** trades sharpness for smoothness (Smooth, Balanced, Sharp). A **Show glasses screen** button appears as soon as glasses are plugged in.
 - **Game controllers:** plug an Xbox or other XInput controller into the PC and the phone sees an Xbox 360 controller (PlayStation pads work through Steam or DS4Windows).
 - **Phone notifications** pop up on the PC while you mirror.
 - **Record to MP4** with sound (F12), and take **screenshots** in one click.
@@ -41,8 +42,8 @@ Plug in your phone (or connect over Wi-Fi), click **Start mirroring**, and your 
 
 | File | What it is |
 | --- | --- |
-| `MirrorDock-1.2.2-Setup.exe` | Installer. Adds a Start menu entry, a desktop shortcut and an uninstaller in *Settings > Apps*. No admin rights needed. |
-| `MirrorDock-1.2.2-portable.zip` | Unzip anywhere and run `MirrorDock.exe`. Nothing is installed. |
+| `MirrorDock-1.3.0-Setup.exe` | Installer. Adds a Start menu entry, a desktop shortcut and an uninstaller in *Settings > Apps*. No admin rights needed. |
+| `MirrorDock-1.3.0-portable.zip` | Unzip anywhere and run `MirrorDock.exe`. Nothing is installed. |
 
 <img src="docs/screenshots/installer.png" alt="MirrorDock installer" width="420">
 
@@ -53,7 +54,7 @@ MirrorDock is new and not code-signed (certificates cost hundreds of dollars a y
 You can check that your download matches the release by comparing its SHA-256 hash with `SHA256SUMS.txt` on the release page:
 
 ```
-Get-FileHash .\MirrorDock-1.2.2-Setup.exe -Algorithm SHA256
+Get-FileHash .\MirrorDock-1.3.0-Setup.exe -Algorithm SHA256
 ```
 
 The full source is in this repo, and you can build it yourself (see below).

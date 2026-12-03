@@ -17,7 +17,10 @@ namespace MirrorDock
         const int SRCCOPY = 0xCC0020, COLORONCOLOR = 3;
 
         // False if it couldn't (odd pixel layout); then the caller falls back to GDI+.
-        public static bool Draw(IntPtr hdc, Bitmap bmp, Rectangle dest)
+        public static bool Draw(IntPtr hdc, Bitmap bmp, Rectangle dest) { return Draw(hdc, bmp, dest, 0, bmp.Width); }
+
+        // Draws columns srcX..srcX+srcW of the bitmap (the right eye of side-by-side glasses, for example).
+        public static bool Draw(IntPtr hdc, Bitmap bmp, Rectangle dest, int srcX, int srcW)
         {
             PixelFormat pf = bmp.PixelFormat;
             if (pf != PixelFormat.Format32bppPArgb && pf != PixelFormat.Format32bppRgb && pf != PixelFormat.Format32bppArgb) return false;
@@ -26,8 +29,8 @@ namespace MirrorDock
             {
                 if (bd.Stride != bmp.Width * 4) return false;
                 var h = new BITMAPINFOHEADER { biSize = 40, biWidth = bmp.Width, biHeight = -bmp.Height, biPlanes = 1, biBitCount = 32 };
-                if (dest.Width != bmp.Width || dest.Height != bmp.Height) SetStretchBltMode(hdc, COLORONCOLOR);   // only while resizing
-                return StretchDIBits(hdc, dest.X, dest.Y, dest.Width, dest.Height, 0, 0, bmp.Width, bmp.Height, bd.Scan0, ref h, 0, SRCCOPY) != 0;
+                if (dest.Width != srcW || dest.Height != bmp.Height) SetStretchBltMode(hdc, COLORONCOLOR);   // only while resizing
+                return StretchDIBits(hdc, dest.X, dest.Y, dest.Width, dest.Height, srcX, 0, srcW, bmp.Height, bd.Scan0, ref h, 0, SRCCOPY) != 0;
             }
             finally { bmp.UnlockBits(bd); }
         }
